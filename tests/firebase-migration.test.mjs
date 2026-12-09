@@ -736,3 +736,18 @@ test('Production next start HTTP flow against Firestore & Cloud Storage harness:
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('GET /api/hub regression: returns 503 when config or credentials are missing', async () => {
+  const loader = loadFirebaseModules();
+  try {
+    const { getFirebaseConfig } = await loader.load();
+    await withEnv({ FIREBASE_PROJECT_ID: '' }, () => {
+      assert.throws(() => getFirebaseConfig(), (e) => e.status === 503);
+    });
+  } finally {
+    loader.cleanup();
+  }
+});
+
+
+

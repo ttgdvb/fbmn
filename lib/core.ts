@@ -227,7 +227,25 @@ async function newSession(r: Request, userId: string, sessionVersion?: number) {
 
 export async function state(r: Request) {
   const db = database();
-  const workspaceSnap = await db.collection(COLLECTIONS.workspace).doc('main').get();
+  let workspaceSnap;
+  try {
+    workspaceSnap = await db.collection(COLLECTIONS.workspace).doc('main').get();
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (
+      msg.includes('Could not load the default credentials') ||
+      msg.includes('DefaultCredentials') ||
+      msg.includes('credential') ||
+      msg.includes('Application Default Credentials') ||
+      msg.includes('auth')
+    ) {
+      throw new HubError(
+        'Firebase chưa được cấu hình hoặc thiếu chứng thực hợp lệ (Credentials). Vui lòng cấu hình FIREBASE_SERVICE_ACCOUNT_KEY hoặc các biến môi trường Firebase.',
+        503
+      );
+    }
+    throw error;
+  }
   const initialized = workspaceSnap.exists;
   const user = await currentUser(r);
   if (!user) {
@@ -920,7 +938,24 @@ export async function callback(r: Request) {
 }
 
 export function errorResponse(error: unknown) {
-  if (!(error instanceof HubError)) console.error('[hub_error]', error);
+  if (!(error instanceof HubError)) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (
+      msg.includes('Could not load the default credentials') ||
+      msg.includes('DefaultCredentials') ||
+      msg.includes('credential') ||
+      msg.includes('Application Default Credentials')
+    ) {
+      return json(
+        {
+          error:
+            'Firebase chưa được cấu hình hoặc thiếu chứng thực hợp lệ (Credentials). Vui lòng cấu hình FIREBASE_SERVICE_ACCOUNT_KEY hoặc các biến môi trường Firebase.',
+        },
+        503
+      );
+    }
+    console.error('[hub_error]', error);
+  }
   return error instanceof HubError
     ? json({ error: error.message }, error.status)
     : json(
