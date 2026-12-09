@@ -1,13 +1,22 @@
-import { env } from "cloudflare:workers";
-import { drizzle } from "drizzle-orm/d1";
+import { drizzle } from "drizzle-orm/sqlite-proxy";
+import { getDatabase } from "../lib/platform/db";
 import * as schema from "./schema";
 
 export function getDb() {
-  if (!env.DB) {
-    throw new Error(
-      "Cloudflare D1 binding `DB` is unavailable. Set the `d1` field in .openai/hosting.json to `DB` or let your control plane inject the real binding values before using the database."
-    );
-  }
-
-  return drizzle(env.DB, { schema });
+  return drizzle(
+    async (sql, params, method) => {
+      const stmt = getDatabase().prepare(sql).bind(...params);
+      if (method === "get") {
+        const row = await stmt.first<Record<string, unknown>>();
+        return { rows: row ? Object.values(row) : [] };
+      }
+      if (method === "run") {
+        await stmt.run();
+        return { rows: [] };
+      }
+      const res = await stmt.all<Record<string, unknown>>();
+      return { rows: res.results.map((r) => Object.values(r)) };
+    },
+    { schema }
+  );
 }

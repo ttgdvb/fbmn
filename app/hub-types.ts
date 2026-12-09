@@ -7,4 +7,4 @@ export type PageGrantDraft = { role: 'none' | 'viewer' | 'manager'; canPublish: 
 export type AuditEntry = { id: string; actor_name: string; action: string; subject: string; detail: string; created: string };
 export type ActionResult = { ok?: boolean; error?: string; userId?: string; username?: string; assignedPageCount?: number; refreshPending?: boolean; results?: { ok: boolean; name: string; count?: number; error?: string }[] };
 export type Act = (body: Record<string, unknown>, message?: string) => Promise<ActionResult>;
-export type HubState = { initialized: boolean; user: UserRecord | null; configured?: boolean; connections?: Connection[]; pages?: PageRecord[]; users?: UserRecord[]; grants?: Grant[]; audit?: AuditEntry[] };
+export type HubState = { initialized: boolean; user: UserRecord | null; bootstrapReady?: boolean; configured?: boolean; connections?: Connection[]; pages?: PageRecord[]; users?: UserRecord[]; grants?: Grant[]; audit?: AuditEntry[] };

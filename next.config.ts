@@ -1,7 +1,16 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  outputFileTracingExcludes: {
+    "*": [
+      "./scripts/**",
+      "./worker/**",
+      "./tests/**",
+      "./examples/**",
+      "./.openai/**",
+      "./vite.config.ts",
+    ],
+  },
 };
 
 export default nextConfig;

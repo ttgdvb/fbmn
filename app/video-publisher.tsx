@@ -3,9 +3,10 @@ import { useCallback,useEffect,useRef,useState,type FormEvent } from 'react';
 import { CalendarClock,Check,ExternalLink,Film,LoaderCircle,RefreshCw,Send,X } from 'lucide-react';
 import type {PageRecord} from './hub-types';
 import {Dialog} from './hub-ui';
-import {toolRequest,ToolError,ErrorNote,displayDate} from './page-tool-hooks';
+import {toolRequest,putPresignedBlob,ToolError,ErrorNote,displayDate} from './page-tool-hooks';
 
-type Upload={id:string;name:string;title:string;size:number;state:string;uploaded:number;nextOffset:number;scheduledAt:number|null;updated:string;videoId:string|null;url:string|null};
+type UploadStaging={mode:'presigned-put'|'presigned-multipart'|'route-multipart';partSize:number;uploadId?:string;token:string};
+type Upload={id:string;name:string;title:string;size:number;state:string;uploaded:number;nextOffset:number;scheduledAt:number|null;updated:string;videoId:string|null;url:string|null;staging?:UploadStaging};
 const labels:Record<string,string>={starting:'Đang khởi tạo',uploading:'Chưa gửi lệnh xuất bản',transferring:'Đang tải video',finishing:'Đang gửi lệnh xuất bản',submitted:'Facebook đang xử lý',ready:'Facebook đã xử lý xong',scheduled:'Meta đã nhận lịch đăng',unknown:'Cần kiểm tra kết quả trên Facebook',failed:'Lượt tải không hoàn tất'};
 export function VideoPublisher({page,ready,onAccessChange}:{page:PageRecord;ready:boolean;onAccessChange:()=>void}) {
   const [file,setFile]=useState<File|null>(null),[preview,setPreview]=useState(''),[text,setText]=useState(''),[title,setTitle]=useState('');
@@ -35,11 +36,45 @@ export function VideoPublisher({page,ready,onAccessChange}:{page:PageRecord;read
       requestId.current ||=crypto.randomUUID();
       let job=await toolRequest('/api/page-videos',{method:'POST',headers:{'content-type':'application/json'},signal:abort.signal,body:JSON.stringify({action:'start',pageId:page.id,requestId:requestId.current,name:file.name,type:file.type,size:file.size,text,title,fingerprint,scheduledAt:scheduleValue()})}) as unknown as Upload;
       if(abort.signal.aborted)return;
-      while(job.state==='uploading'&&job.uploaded<file.size){
-        stage='transfer';setPhase('Đang tải video lên Facebook…');setProgress(Math.floor(job.uploaded/file.size*100));
-        if(job.nextOffset<=job.uploaded||job.nextOffset>file.size)throw new Error('Vị trí tải video chưa hợp lệ.');
-        job=await toolRequest(`/api/page-videos?pageId=${page.id}&id=${job.id}`,{method:'POST',headers:{'content-type':'application/octet-stream','x-video-offset':String(job.uploaded)},body:file.slice(job.uploaded,job.nextOffset),signal:abort.signal}) as unknown as Upload;
+      if(job.state==='uploading'&&job.staging){
+        const st=job.staging;
+        if(st.mode==='presigned-put'){
+          setPhase('Đang chuẩn bị tải video…');
+          const presigned=await toolRequest('/api/page-videos',{method:'POST',headers:{'content-type':'application/json'},signal:abort.signal,body:JSON.stringify({action:'presign-put',pageId:page.id,id:job.id,token:st.token})});
+          setPhase('Đang tải video lên kho lưu trữ…');setProgress(15);
+          await putPresignedBlob(String(presigned.url),file,String(presigned.contentType||file.type||'video/mp4'),abort.signal);
+          setProgress(50);
+        }else{
+          const totalParts=Math.ceil(file.size/st.partSize);
+          for(let part=1;part<=totalParts;part++){
+            if(abort.signal.aborted)return;
+            setPhase(`Đang tải video lên kho lưu trữ (${part}/${totalParts})…`);
+            setProgress(Math.floor(((part-1)/totalParts)*50));
+            const start=(part-1)*st.partSize,slice=file.slice(start,Math.min(start+st.partSize,file.size));
+            if(st.mode==='presigned-multipart'){
+              const presigned=await toolRequest('/api/page-videos',{method:'POST',headers:{'content-type':'application/json'},signal:abort.signal,body:JSON.stringify({action:'presign-part',pageId:page.id,id:job.id,uploadId:st.uploadId,token:st.token,part})});
+              await putPresignedBlob(String(presigned.url),slice,undefined,abort.signal);
+            }else{
+              await toolRequest(`/api/page-videos?pageId=${page.id}&id=${job.id}&stagePart=${part}`,{method:'POST',headers:{'content-type':'application/octet-stream','x-stage-upload-id':String(st.uploadId),'x-stage-token':st.token},body:slice,signal:abort.signal});
+            }
+          }
+        }
         if(abort.signal.aborted)return;
+        setPhase('Đang xác nhận tệp video tạm…');
+        const staged=await toolRequest('/api/page-videos',{method:'POST',headers:{'content-type':'application/json'},signal:abort.signal,body:JSON.stringify({action:'complete-staging',pageId:page.id,id:job.id,uploadId:st.uploadId,token:st.token})});
+        const readyToken=String(staged.token);
+        while(job.state==='uploading'&&job.uploaded<file.size){
+          stage='transfer';setPhase('Đang chuyển video lên Facebook…');setProgress(50+Math.floor(job.uploaded/file.size*50));
+          job=await toolRequest('/api/page-videos',{method:'POST',headers:{'content-type':'application/json'},signal:abort.signal,body:JSON.stringify({action:'transfer-staged',pageId:page.id,id:job.id,token:readyToken})}) as unknown as Upload;
+          if(abort.signal.aborted)return;
+        }
+      }else{
+        while(job.state==='uploading'&&job.uploaded<file.size){
+          stage='transfer';setPhase('Đang tải video lên Facebook…');setProgress(Math.floor(job.uploaded/file.size*100));
+          if(job.nextOffset<=job.uploaded||job.nextOffset>file.size)throw new Error('Vị trí tải video chưa hợp lệ.');
+          job=await toolRequest(`/api/page-videos?pageId=${page.id}&id=${job.id}`,{method:'POST',headers:{'content-type':'application/octet-stream','x-video-offset':String(job.uploaded)},body:file.slice(job.uploaded,job.nextOffset),signal:abort.signal}) as unknown as Upload;
+          if(abort.signal.aborted)return;
+        }
       }
       if(job.state==='uploading'){
         stage='finish';setProgress(100);setPhase('Đang giao video cho Facebook xử lý…');

@@ -4,12 +4,12 @@ import {CalendarClock,Check,ExternalLink,Files,LoaderCircle,RefreshCw,Send,Squar
 import type {PageRecord} from './hub-types';
 import {Dialog} from './hub-ui';
 import {PhotoGrid} from './post-composer-panel';
-import {toolRequest,ToolError,ErrorNote,displayDate} from './page-tool-hooks';
+import {toolRequest,putPresignedBlob,DIRECT_UPLOAD_THRESHOLD,ToolError,ErrorNote,displayDate} from './page-tool-hooks';
 
 type FileInfo={name:string;size:number;type:string;hash:string};
 type Target={id:string;pageId:string|null;name:string;state:string;result:Record<string,any>|null;error:string|null;attempts:number};
 type Summary={total:number;succeeded:number;failed:number;unknown:number;pending:number;uploading:number;processing:number;forbidden:number};
-type Batch={id:string;payload:{kind:'photos'|'video';text:string;title:string;files:FileInfo[];scheduledAt:number|null};status:string;created:string;expires:number;targets:Target[];summary:Summary;upload:{received:number;nextPart:number;partSize:number}};
+type Batch={id:string;payload:{kind:'photos'|'video';text:string;title:string;files:FileInfo[];scheduledAt:number|null};status:string;created:string;expires:number;targets:Target[];summary:Summary;upload:{directUpload?:boolean;received:number;nextPart:number;partSize:number}};
 type History={id:string;created:string;status:string;kind:string;text:string;summary:Summary};
 const labels:Record<string,string>={pending:'Chờ gửi',processing:'Đang xử lý',uploading:'Đang tải video lên Page',succeeded:'Đã gửi thành công',failed:'Có lỗi',unknown:'Cần kiểm tra Facebook',forbidden:'Không còn quyền'};
 async function hash(blob:Blob){return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer())),n=>n.toString(16).padStart(2,'0')).join('');}
@@ -47,10 +47,39 @@ export function BulkPostsPanel({pages,onAccessChange}:{pages:PageRecord[];onAcce
       if(files.length!==b.payload.files.length)throw new Error('Chọn lại các tệp gốc để hoàn tất lượt tải còn dở. Nội dung và danh sách Page được giữ nguyên.');
       for(let i=0;i<files.length;i++){const original=b.payload.files[i],file=files[i];if(file.name!==original.name||file.size!==original.size||await hash(b.payload.kind==='video'?file.slice(0,65536):file)!==original.hash)throw new Error('Tệp không khớp đợt đã lưu. Chọn lại đúng tệp gốc.');}
       if(b.payload.kind==='photos'){
-        setPhase('Đang tải ảnh chung cho cả đợt…');const body=new FormData();for(const file of files)body.append('photos',file);
-        b=await toolRequest(`/api/bulk-posts?id=${b.id}`,{method:'POST',body,signal}) as unknown as Batch;
+        const totalBytes=files.reduce((n,f)=>n+f.size,0);
+        let uploadedDirect=false;
+        if(b.upload.directUpload&&totalBytes>DIRECT_UPLOAD_THRESHOLD){
+          setPhase('Đang tải ảnh chung lên kho lưu trữ…');
+          const presigned=await action({action:'presign-photos',id:b.id},signal) as {directUpload?:boolean;alreadyReady?:boolean;batch?:Batch;uploads?:{index:number;url:string;contentType:string}[]};
+          if(presigned.alreadyReady&&presigned.batch){b=presigned.batch;uploadedDirect=true;}
+          else if(presigned.directUpload&&presigned.uploads?.length){
+            for(const u of presigned.uploads)await putPresignedBlob(u.url,files[u.index],u.contentType,signal);
+            b=await action({action:'commit-photos',id:b.id},signal) as unknown as Batch;uploadedDirect=true;
+          }
+        }
+        if(!uploadedDirect){
+          setPhase('Đang tải ảnh chung cho cả đợt…');const body=new FormData();for(const file of files)body.append('photos',file);
+          b=await toolRequest(`/api/bulk-posts?id=${b.id}`,{method:'POST',body,signal}) as unknown as Batch;
+        }
       }else{
-        const file=files[0];while(b.upload.received<file.size){setPhase(`Đang tải video chung · ${Math.floor(b.upload.received/file.size*100)}%`);const part=b.upload.nextPart,start=(part-1)*b.upload.partSize;b=await toolRequest(`/api/bulk-posts?id=${b.id}&part=${part}`,{method:'POST',headers:{'content-type':'application/octet-stream'},body:file.slice(start,Math.min(start+b.upload.partSize,file.size)),signal}) as unknown as Batch;if(mounted.current)setBatch(b);}
+        const file=files[0];
+        while(b.upload.received<file.size){
+          setPhase(`Đang tải video chung · ${Math.floor(b.upload.received/file.size*100)}%`);
+          const part=b.upload.nextPart,start=(part-1)*b.upload.partSize,slice=file.slice(start,Math.min(start+b.upload.partSize,file.size));
+          if(b.upload.directUpload){
+            const presigned=await action({action:'presign-video-part',id:b.id,part},signal) as {directUpload?:boolean;alreadyReady?:boolean;batch?:Batch;url?:string};
+            if(presigned.alreadyReady&&presigned.batch){b=presigned.batch;if(mounted.current)setBatch(b);break;}
+            if(presigned.directUpload&&presigned.url){
+              await putPresignedBlob(presigned.url,slice,undefined,signal);
+              b=await action({action:'record-video-part',id:b.id,part,hash:await hash(slice)},signal) as unknown as Batch;
+              if(mounted.current)setBatch(b);
+              continue;
+            }
+          }
+          b=await toolRequest(`/api/bulk-posts?id=${b.id}&part=${part}`,{method:'POST',headers:{'content-type':'application/octet-stream'},body:slice,signal}) as unknown as Batch;
+          if(mounted.current)setBatch(b);
+        }
         setPhase('Đang hoàn tất tệp video chung…');b=await action({action:'complete-video',id:b.id},signal) as unknown as Batch;
       }
     }

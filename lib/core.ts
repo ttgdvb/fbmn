@@ -1,5 +1,6 @@
-import { env } from 'cloudflare:workers';
-import { getChatGPTUser } from '../app/chatgpt-auth';
+import { getDatabase } from './platform/db';
+import { getRuntimeConfig } from './platform/config';
+import { isBootstrapConfigured, verifyBootstrapSecret } from './platform/bootstrap';
 import { HubError, listManagedPages, metaRequest, exchangeCode } from './meta.mjs';
 import { providerConfig, activationMessage } from './provider-config.mjs';
 import { randomSecret, digest, passwordHash, secureEqual, encrypt, decrypt } from './security.mjs';
@@ -7,13 +8,36 @@ import { manageAccounts, validatedPassword, auditStatement } from './accounts';
 import { socialCapabilities, socialScopes } from './social-policy.mjs';
 
 type Row = Record<string, any>;
-export const database = () => { if (!env.DB) throw new HubError('Kho dữ liệu chưa sẵn sàng.', 503); return env.DB; };
-const runtime = () => env as Cloudflare.Env & { HUB_ENCRYPTION_KEY?: string; APP_ORIGIN?: string; META_APP_ID?: string; META_APP_SECRET?: string; META_GRAPH_VERSION?: string; META_CONFIG_ID?: string };
+export const database = () => getDatabase();
+const runtime = () => getRuntimeConfig();
 const time = () => new Date().toISOString();
 const responseHeaders = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' };
 const json = (body: unknown, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { ...responseHeaders, ...headers } });
 const tokenFromCookie = (r: Request) => (r.headers.get('cookie') || '').split(';').map(x => x.trim()).find(x => x.startsWith('vb_session='))?.slice(11) || '';
-const origin = (r: Request) => runtime().APP_ORIGIN || new URL(r.url).origin;
+const origin = (r: Request) => {
+  const configured = runtime().APP_ORIGIN;
+  if (configured) return configured;
+  const host = r.headers.get('x-forwarded-host')?.split(',')[0]?.trim() || r.headers.get('host')?.trim();
+  const proto = r.headers.get('x-forwarded-proto')?.split(',')[0]?.trim();
+  if (host) return `${proto || (new URL(r.url).protocol === 'https:' ? 'https' : 'http')}://${host}`;
+  return new URL(r.url).origin;
+};
+export const isTrustedOrigin = (r: Request) => {
+  const reqOrigin = r.headers.get('origin');
+  if (!reqOrigin) return false;
+  const allowed = new Set([origin(r), new URL(r.url).origin]);
+  const host = r.headers.get('x-forwarded-host')?.split(',')[0]?.trim() || r.headers.get('host')?.trim();
+  if (host) {
+    allowed.add(`https://${host}`);
+    allowed.add(`http://${host}`);
+  }
+  return allowed.has(reqOrigin);
+};
+const isHttpsRequest = (r: Request) =>
+  origin(r).startsWith('https://') ||
+  r.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() === 'https' ||
+  r.headers.get('origin')?.startsWith('https://') ||
+  false;
 const redirectUri = (r: Request) => new URL('/api/facebook/callback', origin(r)).href;
 const redirectHome = (r: Request, result: string) => new Response(null, { status: 303, headers: { location: new URL(`/?facebook=${result}`, origin(r)).href, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' } });
 export const secretKey = () => runtime().HUB_ENCRYPTION_KEY || '';
@@ -47,7 +71,11 @@ export async function config() {
   } catch { throw new HubError(activationMessage, 503); }
 }
 async function authLimit(r: Request, username: string, purpose: string) {
-  const ip = r.headers.get('cf-connecting-ip') || 'local';
+  const ip =
+    r.headers.get('cf-connecting-ip') ||
+    r.headers.get('x-real-ip') ||
+    r.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    'local';
   const keys = [await digest(`${purpose}|${username}|${ip}`), await digest(`${purpose}|ip|${ip}`)];
   const rows = await Promise.all(keys.map(id => database().prepare('SELECT count,expires FROM attempts WHERE id=?').bind(id).first<Row>()));
   if (rows.some((row, i) => row && row.expires > Date.now() && row.count >= (i === 0 ? 5 : 30))) throw new HubError('Đã thử quá nhiều lần. Vui lòng đợi 15 phút.', 429);
@@ -61,13 +89,13 @@ async function newSession(r: Request, userId: string) {
   await database().prepare('UPDATE users SET last_login=? WHERE id=?').bind(time(), userId).run();
   await database().prepare('DELETE FROM sessions WHERE expires<?').bind(Date.now()).run();
   await database().prepare('INSERT INTO sessions (hash,user_id,expires) VALUES (?,?,?)').bind(await digest(token), userId, Date.now() + 604800000).run();
-  return json({ ok: true }, 200, { 'set-cookie': `vb_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800${new URL(origin(r)).protocol === 'https:' ? '; Secure' : ''}` });
+  return json({ ok: true }, 200, { 'set-cookie': `vb_session=${token}; HttpOnly; Path=/; Max-Age=604800${isHttpsRequest(r) ? '; SameSite=None; Secure' : '; SameSite=Lax'}` });
 }
 
 export async function state(r: Request) {
   const initialized = !!await database().prepare("SELECT id FROM workspace WHERE id='main'").first();
   const user = await currentUser(r);
-  if (!user) return json({ initialized, user: null });
+  if (!user) return json({ initialized, user: null, ...(initialized ? {} : { bootstrapReady: isBootstrapConfigured() }) });
   if (user.must_change_password) return json({ initialized, user, pages: [], connections: [] });
   if (!user.owner) {
     const pages = await database().prepare('SELECT p.id,p.name,p.branch,p.status,p.last_sync,p.tasks,p.token,c.scopes,c.status AS connection_status,a.role AS page_role,a.can_publish,a.can_message FROM pages p JOIN page_access a ON a.page_id=p.id JOIN connections c ON c.id=p.connection_id WHERE a.user_id=? ORDER BY p.name').bind(user.id).all<Row>();
@@ -86,15 +114,20 @@ export async function state(r: Request) {
 }
 
 export async function mutate(r: Request) {
-  if (r.headers.get('origin') !== origin(r) && r.headers.get('origin') !== new URL(r.url).origin) throw new HubError('Yêu cầu không hợp lệ.', 403);
+  if (!isTrustedOrigin(r)) throw new HubError('Yêu cầu không hợp lệ.', 403);
   if (Number(r.headers.get('content-length') || 0) > 20000) throw new HubError('Yêu cầu quá lớn.', 413);
   const raw = await r.text(); if (raw.length > 20000) throw new HubError('Yêu cầu quá lớn.', 413);
   let body: Row; try { body = JSON.parse(raw); } catch { throw new HubError('Nội dung yêu cầu chưa hợp lệ.'); }
   if (!body || typeof body !== 'object') throw new HubError('Nội dung yêu cầu chưa hợp lệ.');
   if (body.action === 'setup') {
-    const identity = await getChatGPTUser();
-    if (!identity) throw new HubError('Cần xác thực chủ sở hữu không gian trước khi tạo tài khoản quản trị.', 403);
+    const limits = await authLimit(r, 'bootstrap', 'setup');
     if (await database().prepare("SELECT id FROM workspace WHERE id='main'").first()) throw new HubError('Tài khoản chủ đã được tạo. Vui lòng đăng nhập.', 409);
+    try {
+      await verifyBootstrapSecret(body.setupSecret);
+    } catch (error) {
+      if (error instanceof HubError && error.status === 403) await failedAuth(limits);
+      throw error;
+    }
     const name = String(body.name || '').trim().slice(0, 80);
     const username = String(body.username || '').trim().toLowerCase();
     if (!name || !/^[a-z0-9][a-z0-9_.@-]{2,63}$/.test(username)) throw new HubError('Nhập họ tên và tên đăng nhập từ 3 ký tự, dùng chữ không dấu hoặc số.');
@@ -103,8 +136,9 @@ export async function mutate(r: Request) {
     const hash = await passwordHash(body.password, salt);
     try {
       await database().batch([
-        database().prepare('INSERT INTO workspace (id,platform_owner) VALUES (?,?)').bind('main', identity.userId),
+        database().prepare('INSERT INTO workspace (id,platform_owner) VALUES (?,?)').bind('main', 'owner-bootstrap'),
         database().prepare('INSERT INTO users (id,name,username,salt,password_hash,owner,created) VALUES (?,?,?,?,?,1,?)').bind(id, name, username, salt, hash, time()),
+        database().prepare('DELETE FROM attempts WHERE id=?').bind(limits[0]),
       ]);
     } catch { throw new HubError('Không gian đã được thiết lập hoặc tên đăng nhập đã tồn tại. Vui lòng tải lại.', 409); }
     return newSession(r, id);
@@ -124,7 +158,7 @@ export async function mutate(r: Request) {
   const actor = await signedIn(r, true);
   if (body.action === 'logout') {
     await database().prepare('DELETE FROM sessions WHERE hash=?').bind(await digest(tokenFromCookie(r))).run();
-    return json({ ok: true }, 200, { 'set-cookie': 'vb_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0' });
+    return json({ ok: true }, 200, { 'set-cookie': `vb_session=; HttpOnly; Path=/; Max-Age=0${isHttpsRequest(r) ? '; SameSite=None; Secure' : '; SameSite=Lax'}` });
   }
   if (body.action === 'changePassword') {
     const password = validatedPassword(body.newPassword);
@@ -246,6 +280,7 @@ export async function callback(r: Request) {
 }
 
 export function errorResponse(error: unknown) {
+  if (!(error instanceof HubError)) console.error('[hub_error]', error);
   return error instanceof HubError ? json({ error: error.message }, error.status) : json({ error: 'Chưa xử lý được yêu cầu. Vui lòng tải lại hoặc kiểm tra cấu hình máy chủ.' }, 500);
 }
 export function callbackError(r: Request, error: unknown) {
