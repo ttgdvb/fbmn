@@ -1,0 +1,62 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1794485360395,
+      "tag": "0000_cuddly_dazzler",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1794491035226,
+      "tag": "0001_minor_stardust",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1794570957500,
+      "tag": "0002_remarkable_sumo",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1794577345421,
+      "tag": "0003_sleepy_scorpion",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1794622999555,
+      "tag": "0004_little_silk_fever",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1794627203932,
+      "tag": "0005_careless_nomad",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1794642836850,
+      "tag": "0006_burly_mongu",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1794645597716,
+      "tag": "0007_huge_earthquake",
+      "breakpoints": true
+    }
+  ]
+}
