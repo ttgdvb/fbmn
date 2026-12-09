@@ -63,34 +63,43 @@ export function getFirebaseConfig(options?: { requireBucket?: boolean }): Fireba
   }
 
   const serviceAccount = parseServiceAccountJson();
+  const fileConfig = (() => {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      return require('../../firebase-applet-config.json') as {
+        projectId?: string;
+        firestoreDatabaseId?: string;
+        storageBucket?: string;
+      };
+    } catch {
+      return {};
+    }
+  })();
+
   const projectId =
     process.env.FIREBASE_PROJECT_ID?.trim() ||
     process.env.GOOGLE_CLOUD_PROJECT?.trim() ||
     serviceAccount?.projectId ||
+    fileConfig.projectId ||
     '';
   const clientEmail =
     process.env.FIREBASE_CLIENT_EMAIL?.trim() || serviceAccount?.clientEmail || '';
   const privateKey = process.env.FIREBASE_PRIVATE_KEY
     ? normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY)
     : serviceAccount?.privateKey || '';
-  const storageBucket = process.env.FIREBASE_STORAGE_BUCKET?.trim() || '';
-  const databaseId = process.env.FIREBASE_DATABASE_ID?.trim() || undefined;
+  const storageBucket =
+    process.env.FIREBASE_STORAGE_BUCKET?.trim() || fileConfig.storageBucket || '';
+  const databaseId =
+    process.env.FIREBASE_DATABASE_ID?.trim() || fileConfig.firestoreDatabaseId || undefined;
   const firestoreEmulatorHost = process.env.FIRESTORE_EMULATOR_HOST?.trim() || undefined;
   const storageEmulatorHost = process.env.FIREBASE_STORAGE_EMULATOR_HOST?.trim() || undefined;
   const hasExplicitCert = Boolean(clientEmail && privateKey);
-  const hasAdc = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim());
+  const hasAdc = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim()) || !hasExplicitCert;
   const isEmulator = Boolean(firestoreEmulatorHost);
 
   if (!projectId && !isEmulator) {
     throw new HubError(
       'Firebase chưa được cấu hình. Cần đặt FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY và FIREBASE_STORAGE_BUCKET.',
-      503
-    );
-  }
-
-  if (!hasExplicitCert && !hasAdc && !isEmulator) {
-    throw new HubError(
-      'Thiếu thông tin xác thực Firebase Admin SDK (FIREBASE_CLIENT_EMAIL và FIREBASE_PRIVATE_KEY hoặc FIREBASE_SERVICE_ACCOUNT_KEY).',
       503
     );
   }
@@ -108,7 +117,7 @@ export function getFirebaseConfig(options?: { requireBucket?: boolean }): Fireba
     privateKey: privateKey || undefined,
     storageBucket,
     databaseId,
-    useApplicationDefault: !hasExplicitCert && hasAdc,
+    useApplicationDefault: hasAdc,
     firestoreEmulatorHost,
     storageEmulatorHost,
     hasSigningCredentials: hasExplicitCert,
