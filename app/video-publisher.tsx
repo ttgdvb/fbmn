@@ -3,9 +3,9 @@ import { useCallback,useEffect,useRef,useState,type FormEvent } from 'react';
 import { CalendarClock,Check,ExternalLink,Film,LoaderCircle,RefreshCw,Send,X } from 'lucide-react';
 import type {PageRecord} from './hub-types';
 import {Dialog} from './hub-ui';
-import {toolRequest,putPresignedBlob,ToolError,ErrorNote,displayDate} from './page-tool-hooks';
+import {toolRequest,putPresignedBlob,putResumableChunk,ToolError,ErrorNote,displayDate} from './page-tool-hooks';
 
-type UploadStaging={mode:'presigned-put'|'presigned-multipart'|'route-multipart';partSize:number;uploadId?:string;token:string};
+type UploadStaging={mode:'presigned-put'|'resumable-put'|'route-multipart';partSize:number;uploadId?:string;token:string};
 type Upload={id:string;name:string;title:string;size:number;state:string;uploaded:number;nextOffset:number;scheduledAt:number|null;updated:string;videoId:string|null;url:string|null;staging?:UploadStaging};
 const labels:Record<string,string>={starting:'Đang khởi tạo',uploading:'Chưa gửi lệnh xuất bản',transferring:'Đang tải video',finishing:'Đang gửi lệnh xuất bản',submitted:'Facebook đang xử lý',ready:'Facebook đã xử lý xong',scheduled:'Meta đã nhận lịch đăng',unknown:'Cần kiểm tra kết quả trên Facebook',failed:'Lượt tải không hoàn tất'};
 export function VideoPublisher({page,ready,onAccessChange}:{page:PageRecord;ready:boolean;onAccessChange:()=>void}) {
@@ -14,8 +14,8 @@ export function VideoPublisher({page,ready,onAccessChange}:{page:PageRecord;read
   const [schedule,setSchedule]=useState(false),[date,setDate]=useState(''),[active,setActive]=useState<Upload|null>(null),[uploads,setUploads]=useState<Upload[]>([]),[historyError,setHistoryError]=useState('');
   const fileInput=useRef<HTMLInputElement>(null),sending=useRef(false),requestId=useRef<string|null>(null),controller=useRef<AbortController|null>(null),mounted=useRef(true);
   const load=useCallback(async()=>{try{const data=await toolRequest(`/api/page-videos?pageId=${page.id}`);if(mounted.current){setUploads(data.uploads as Upload[]);setHistoryError('');}}catch(e){if(mounted.current)setHistoryError((e as Error).message);}},[page.id]);
-  useEffect(()=>{mounted.current=true;void load();return()=>{mounted.current=false;controller.current?.abort();};},[load]);
-  useEffect(()=>{if(!file){setPreview('');return;}const url=URL.createObjectURL(file);setPreview(url);return()=>URL.revokeObjectURL(url);},[file]);
+  useEffect(()=>{mounted.current=true;queueMicrotask(()=>{if(mounted.current)void load();});return()=>{mounted.current=false;controller.current?.abort();};},[load]);
+  useEffect(()=>{let alive=true;const url=file?URL.createObjectURL(file):'';queueMicrotask(()=>{if(alive)setPreview(url);});return()=>{alive=false;if(url)URL.revokeObjectURL(url);};},[file]);
   useEffect(()=>{const warn=(e:BeforeUnloadEvent)=>{if(busy){e.preventDefault();e.returnValue='';}};window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);},[busy]);
   const check=useCallback(async(id:string)=>{const data=await toolRequest(`/api/page-videos?pageId=${page.id}&id=${encodeURIComponent(id)}`) as unknown as Upload;if(mounted.current){setUploads(old=>old.map(u=>u.id===data.id?data:u));setActive(old=>old?.id===data.id?data:old);}return data;},[page.id]);
   useEffect(()=>{
@@ -44,6 +44,18 @@ export function VideoPublisher({page,ready,onAccessChange}:{page:PageRecord;read
           setPhase('Đang tải video lên kho lưu trữ…');setProgress(15);
           await putPresignedBlob(String(presigned.url),file,String(presigned.contentType||file.type||'video/mp4'),abort.signal);
           setProgress(50);
+        }else if(st.mode==='resumable-put'){
+          setPhase('Đang chuẩn bị phiên tải video…');
+          const presigned=await toolRequest('/api/page-videos',{method:'POST',headers:{'content-type':'application/json'},signal:abort.signal,body:JSON.stringify({action:'presign-resumable',pageId:page.id,id:job.id,token:st.token})});
+          const totalParts=Math.ceil(file.size/st.partSize);
+          const mime=String(presigned.contentType||file.type||'video/mp4');
+          for(let part=1;part<=totalParts;part++){
+            if(abort.signal.aborted)return;
+            setPhase(`Đang tải video lên kho lưu trữ (${part}/${totalParts})…`);
+            setProgress(Math.floor(((part-1)/totalParts)*50));
+            const start=(part-1)*st.partSize,end=Math.min(start+st.partSize,file.size);
+            await putResumableChunk(String(presigned.url),file.slice(start,end),{start,end,total:file.size,contentType:mime,signal:abort.signal});
+          }
         }else{
           const totalParts=Math.ceil(file.size/st.partSize);
           for(let part=1;part<=totalParts;part++){
@@ -51,17 +63,12 @@ export function VideoPublisher({page,ready,onAccessChange}:{page:PageRecord;read
             setPhase(`Đang tải video lên kho lưu trữ (${part}/${totalParts})…`);
             setProgress(Math.floor(((part-1)/totalParts)*50));
             const start=(part-1)*st.partSize,slice=file.slice(start,Math.min(start+st.partSize,file.size));
-            if(st.mode==='presigned-multipart'){
-              const presigned=await toolRequest('/api/page-videos',{method:'POST',headers:{'content-type':'application/json'},signal:abort.signal,body:JSON.stringify({action:'presign-part',pageId:page.id,id:job.id,uploadId:st.uploadId,token:st.token,part})});
-              await putPresignedBlob(String(presigned.url),slice,undefined,abort.signal);
-            }else{
-              await toolRequest(`/api/page-videos?pageId=${page.id}&id=${job.id}&stagePart=${part}`,{method:'POST',headers:{'content-type':'application/octet-stream','x-stage-upload-id':String(st.uploadId),'x-stage-token':st.token},body:slice,signal:abort.signal});
-            }
+            await toolRequest(`/api/page-videos?pageId=${page.id}&id=${job.id}&stagePart=${part}`,{method:'POST',headers:{'content-type':'application/octet-stream','x-stage-token':st.token},body:slice,signal:abort.signal});
           }
         }
         if(abort.signal.aborted)return;
         setPhase('Đang xác nhận tệp video tạm…');
-        const staged=await toolRequest('/api/page-videos',{method:'POST',headers:{'content-type':'application/json'},signal:abort.signal,body:JSON.stringify({action:'complete-staging',pageId:page.id,id:job.id,uploadId:st.uploadId,token:st.token})});
+        const staged=await toolRequest('/api/page-videos',{method:'POST',headers:{'content-type':'application/json'},signal:abort.signal,body:JSON.stringify({action:'complete-staging',pageId:page.id,id:job.id,mode:st.mode,token:st.token})});
         const readyToken=String(staged.token);
         while(job.state==='uploading'&&job.uploaded<file.size){
           stage='transfer';setPhase('Đang chuyển video lên Facebook…');setProgress(50+Math.floor(job.uploaded/file.size*50));

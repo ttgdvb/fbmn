@@ -4,10 +4,11 @@ import {CalendarClock,Check,ExternalLink,Files,LoaderCircle,RefreshCw,Send,Squar
 import type {PageRecord} from './hub-types';
 import {Dialog} from './hub-ui';
 import {PhotoGrid} from './post-composer-panel';
-import {toolRequest,putPresignedBlob,DIRECT_UPLOAD_THRESHOLD,ToolError,ErrorNote,displayDate} from './page-tool-hooks';
+import {toolRequest,putPresignedBlob,putResumableChunk,DIRECT_UPLOAD_THRESHOLD,ToolError,ErrorNote,displayDate} from './page-tool-hooks';
 
 type FileInfo={name:string;size:number;type:string;hash:string};
-type Target={id:string;pageId:string|null;name:string;state:string;result:Record<string,any>|null;error:string|null;attempts:number};
+type TargetResult={uploaded?:number;size?:number;scheduledAt?:number|null;url?:string|null;postId?:string|null;videoId?:string|null};
+type Target={id:string;pageId:string|null;name:string;state:string;result:TargetResult|null;error:string|null;attempts:number};
 type Summary={total:number;succeeded:number;failed:number;unknown:number;pending:number;uploading:number;processing:number;forbidden:number};
 type Batch={id:string;payload:{kind:'photos'|'video';text:string;title:string;files:FileInfo[];scheduledAt:number|null};status:string;created:string;expires:number;targets:Target[];summary:Summary;upload:{directUpload?:boolean;received:number;nextPart:number;partSize:number}};
 type History={id:string;created:string;status:string;kind:string;text:string;summary:Summary};
@@ -15,20 +16,21 @@ const labels:Record<string,string>={pending:'Chờ gửi',processing:'Đang xử
 async function hash(blob:Blob){return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer())),n=>n.toString(16).padStart(2,'0')).join('');}
 const summarize=(targets:Target[])=>{const s:Summary={total:targets.length,succeeded:0,failed:0,unknown:0,pending:0,uploading:0,processing:0,forbidden:0};for(const t of targets)if(t.state in s)s[t.state as keyof Summary]++;return s;};
 async function action(body:Record<string,unknown>,signal?:AbortSignal){return toolRequest('/api/bulk-posts',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal});}
+function resolveScheduledAt(schedule:boolean,date:string){if(!schedule)return null;const at=Date.parse(`${date}:00+07:00`);if(!Number.isFinite(at)||at<Date.now()+11*60000||at>Date.now()+75*86400000)throw new Error('Chọn lịch từ 11 phút đến 75 ngày tới, theo giờ Việt Nam.');return at;}
 export function BulkPostsPanel({pages,onAccessChange}:{pages:PageRecord[];onAccessChange:()=>void}){
   const [selected,setSelected]=useState<Set<string>>(new Set()),[search,setSearch]=useState(''),[kind,setKind]=useState<'photos'|'video'>('photos');
   const [text,setText]=useState(''),[title,setTitle]=useState(''),[files,setFiles]=useState<File[]>([]),[videoPreview,setVideoPreview]=useState('');
   const [schedule,setSchedule]=useState(false),[date,setDate]=useState(''),[batch,setBatch]=useState<Batch|null>(null),[history,setHistory]=useState<History[]>([]);
-  const [busy,setBusy]=useState(false),[phase,setPhase]=useState(''),[issue,setIssue]=useState(''),[notice,setNotice]=useState(''),[historyError,setHistoryError]=useState(''),[confirm,setConfirm]=useState(false),[retryMode,setRetryMode]=useState(false),[stopping,setStopping]=useState(false);
+  const [busy,setBusy]=useState(false),[phase,setPhase]=useState(''),[issue,setIssue]=useState(''),[notice,setNotice]=useState(''),[historyError,setHistoryError]=useState(''),[confirm,setConfirm]=useState(false),[retryMode,setRetryMode]=useState(false),[stopping,setStopping]=useState(false),[now,setNow]=useState(()=>Date.now());
   const running=useRef(false),stop=useRef(false),mounted=useRef(true),abort=useRef<AbortController|null>(null),draftId=useRef<string|null>(null),fileInput=useRef<HTMLInputElement>(null);
   const allowed=pages.filter(p=>p.can_publish),shown=allowed.filter(p=>`${p.name} ${p.branch}`.toLocaleLowerCase('vi').includes(search.toLocaleLowerCase('vi')));
   const fixed=!!batch,locked=busy||fixed;
-  const loadHistory=useCallback(async()=>{try{const data=await toolRequest('/api/bulk-posts');if(mounted.current){setHistory(data.batches as History[]);setHistoryError('');}}catch(e){if(mounted.current)setHistoryError((e as Error).message);}},[]);
-  useEffect(()=>{mounted.current=true;void loadHistory();return()=>{mounted.current=false;abort.current?.abort();};},[loadHistory]);
-  useEffect(()=>{if(kind!=='video'||!files[0]){setVideoPreview('');return;}const url=URL.createObjectURL(files[0]);setVideoPreview(url);return()=>URL.revokeObjectURL(url);},[kind,files]);
+  const loadHistory=useCallback(async()=>{try{const data=await toolRequest('/api/bulk-posts');if(mounted.current){setHistory(data.batches as History[]);setHistoryError('');setNow(Date.now());}}catch(e){if(mounted.current)setHistoryError((e as Error).message);}},[]);
+  useEffect(()=>{mounted.current=true;const timer=setInterval(()=>setNow(Date.now()),60000);void Promise.resolve().then(()=>{if(mounted.current)void loadHistory();});return()=>{mounted.current=false;clearInterval(timer);abort.current?.abort();};},[loadHistory]);
+  useEffect(()=>{let active=true;const url=kind==='video'&&files[0]?URL.createObjectURL(files[0]):'';queueMicrotask(()=>{if(active)setVideoPreview(url);});return()=>{active=false;if(url)URL.revokeObjectURL(url);};},[kind,files]);
   useEffect(()=>{const warn=(e:BeforeUnloadEvent)=>{if(busy||(!batch&&(text.trim()||files.length))){e.preventDefault();e.returnValue='';}};window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);},[busy,batch,text,files.length]);
   function edited(){draftId.current=null;setNotice('');setIssue('');}
-  function scheduledAt(){if(!schedule)return null;const at=Date.parse(`${date}:00+07:00`);if(!Number.isFinite(at)||at<Date.now()+11*60000||at>Date.now()+75*86400000)throw new Error('Chọn lịch từ 11 phút đến 75 ngày tới, theo giờ Việt Nam.');return at;}
+  function scheduledAt(){return resolveScheduledAt(schedule,date);}
   function submit(e:FormEvent){e.preventDefault();try{if(!selected.size)throw new Error('Chọn ít nhất một Page.');if(kind==='video'&&!files.length)throw new Error('Chọn một video.');if(kind==='photos'&&!text.trim()&&!files.length)throw new Error('Nhập nội dung hoặc chọn ảnh.');scheduledAt();setRetryMode(false);setIssue('');setConfirm(true);}catch(e){setIssue((e as Error).message);}}
   async function getBatch(id:string,signal?:AbortSignal){return await toolRequest(`/api/bulk-posts?id=${encodeURIComponent(id)}`,{signal}) as unknown as Batch;}
   function reflect(b:Batch){setBatch(b);setKind(b.payload.kind);setText(b.payload.text);setTitle(b.payload.title);setSelected(new Set(b.targets.flatMap(t=>t.pageId?[t.pageId]:[])));setSchedule(!!b.payload.scheduledAt);setDate(b.payload.scheduledAt?new Date(b.payload.scheduledAt+7*3600000).toISOString().slice(0,16):'');draftId.current=b.id;}
@@ -64,23 +66,34 @@ export function BulkPostsPanel({pages,onAccessChange}:{pages:PageRecord[];onAcce
         }
       }else{
         const file=files[0];
-        while(b.upload.received<file.size){
-          setPhase(`Đang tải video chung · ${Math.floor(b.upload.received/file.size*100)}%`);
-          const part=b.upload.nextPart,start=(part-1)*b.upload.partSize,slice=file.slice(start,Math.min(start+b.upload.partSize,file.size));
-          if(b.upload.directUpload){
-            const presigned=await action({action:'presign-video-part',id:b.id,part},signal) as {directUpload?:boolean;alreadyReady?:boolean;batch?:Batch;url?:string};
-            if(presigned.alreadyReady&&presigned.batch){b=presigned.batch;if(mounted.current)setBatch(b);break;}
-            if(presigned.directUpload&&presigned.url){
-              await putPresignedBlob(presigned.url,slice,undefined,signal);
-              b=await action({action:'record-video-part',id:b.id,part,hash:await hash(slice)},signal) as unknown as Batch;
+        let usedDirectResumable=false;
+        if(b.upload.directUpload){
+          const session=await action({action:'presign-video-resumable',id:b.id},signal) as {directUpload?:boolean;alreadyReady?:boolean;batch?:Batch;uploadUrl?:string;partSize?:number;receivedBytes?:number};
+          if(session.alreadyReady&&session.batch){b=session.batch;if(mounted.current)setBatch(b);usedDirectResumable=true;}
+          else if(session.directUpload&&session.uploadUrl){
+            usedDirectResumable=true;
+            let offset=Number(session.receivedBytes||0);
+            const step=Number(session.partSize||b.upload.partSize);
+            while(offset<file.size){
+              if(signal.aborted)return b;
+              setPhase(`Đang tải video chung · ${Math.floor(offset/file.size*100)}%`);
+              const end=Math.min(offset+step,file.size);
+              await putResumableChunk(session.uploadUrl,file.slice(offset,end),{start:offset,end,total:file.size,contentType:file.type||'video/mp4',signal});
+              b=await action({action:'record-video-progress',id:b.id,receivedBytes:end},signal) as unknown as Batch;
               if(mounted.current)setBatch(b);
-              continue;
+              offset=end;
             }
           }
-          b=await toolRequest(`/api/bulk-posts?id=${b.id}&part=${part}`,{method:'POST',headers:{'content-type':'application/octet-stream'},body:slice,signal}) as unknown as Batch;
-          if(mounted.current)setBatch(b);
         }
-        setPhase('Đang hoàn tất tệp video chung…');b=await action({action:'complete-video',id:b.id},signal) as unknown as Batch;
+        if(!usedDirectResumable){
+          while(b.upload.received<file.size){
+            setPhase(`Đang tải video chung · ${Math.floor(b.upload.received/file.size*100)}%`);
+            const part=b.upload.nextPart,start=(part-1)*b.upload.partSize,slice=file.slice(start,Math.min(start+b.upload.partSize,file.size));
+            b=await toolRequest(`/api/bulk-posts?id=${b.id}&part=${part}`,{method:'POST',headers:{'content-type':'application/octet-stream'},body:slice,signal}) as unknown as Batch;
+            if(mounted.current)setBatch(b);
+          }
+        }
+        if(b.status!=='ready'){setPhase('Đang hoàn tất tệp video chung…');b=await action({action:'complete-video',id:b.id},signal) as unknown as Batch;}
       }
     }
     if(mounted.current)setBatch(b);return b;
@@ -115,7 +128,7 @@ export function BulkPostsPanel({pages,onAccessChange}:{pages:PageRecord[];onAcce
     }finally{running.current=false;if(mounted.current){setBusy(false);setPhase('');setStopping(false);}}
   }
   const pending=batch?batch.targets.filter(t=>['pending','uploading','processing'].includes(t.state)).length:0;
-  const failed=batch?.targets.filter(t=>t.state==='failed').length||0,expired=!!batch&&batch.expires<Date.now();
+  const failed=batch?.targets.filter(t=>t.state==='failed').length||0,expired=!!batch&&batch.expires<now;
   const confirmTargets=batch?batch.targets.filter(t=>retryMode?t.state==='failed':['pending','uploading','processing'].includes(t.state)):allowed.filter(p=>selected.has(p.id)).map(p=>({id:p.id,name:p.name}));
   return <div className="bulk-layout"><div className="bulk-main"><section className="panel"><div className="panel-head"><div><h2>Đăng nhiều Page</h2><p>Một nội dung chung · Mỗi Page có bài và kết quả riêng.</p></div><Files size={23}/></div><form className="composer-body" onSubmit={submit}>
     <div className="bulk-page-select"><div className="bulk-select-head"><b>Chọn Page ({selected.size})</b><button type="button" className="text-button" disabled={locked} onClick={()=>{setSelected(new Set(shown.map(p=>p.id)));edited();}}>Chọn tất cả đang hiển thị</button><button type="button" className="text-button muted" disabled={locked} onClick={()=>{setSelected(new Set());edited();}}>Bỏ chọn</button></div><input aria-label="Tìm Page đăng nhiều" placeholder="Tìm Page hoặc cơ sở…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="bulk-page-options">{shown.map(p=><label key={p.id}><input type="checkbox" checked={selected.has(p.id)} disabled={locked} aria-label={`Đăng chung lên ${p.name}`} onChange={e=>{setSelected(old=>{const next=new Set(old);e.target.checked?next.add(p.id):next.delete(p.id);return next;});edited();}}/><span><b>{p.name}</b><small>{p.branch||'Chưa gắn cơ sở'}{!p.social?.publish.ready?' · Cần kiểm tra kết nối':''}</small></span></label>)}</div><small>Chỉ liệt kê Page được giao quyền đăng. Tối đa 50 Page mỗi đợt.</small></div>

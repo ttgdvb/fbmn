@@ -1,0 +1,12 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // All Firestore operations happen strictly on the Next.js server via Firebase Admin SDK
+    // after verifying HttpOnly session cookies and per-Page RBAC permissions.
+    // Direct access from browser/client SDKs is completely blocked.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,10 +1,9 @@
 import { database, isTrustedOrigin, secretKey, signedIn } from './core';
-import { getStorage } from './platform/storage';
-import { signStagingClaim, verifyStagingClaim } from './platform/bootstrap';
+import { getMediaStorage } from './firebase/storage';
+import { signStagingClaim, verifyStagingClaim } from './firebase/bootstrap';
 import { authorizedPage, limitedBody, pageToolsError } from './page-tools';
 import { videoRepository } from './video-repository.mjs';
 import { HubError, metaRequest } from './meta.mjs';
-import { auditStatement } from './accounts';
 import { startVideo, transferVideo, finishVideo } from './video-service.mjs';
 import {
   MAX_VIDEO_CHUNK,
@@ -16,7 +15,7 @@ import { blobHash } from './social-media.mjs';
 
 type Row = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
-const STAGE_S3_PART = 8 * 1024 * 1024;
+const STAGE_DIRECT_PART = 8 * 1024 * 1024;
 const STAGE_ROUTE_PART = 3 * 1024 * 1024;
 const DIRECT_CHUNK_SAFE = Math.floor(3.5 * 1024 * 1024);
 
@@ -33,11 +32,23 @@ function stagingKeyFor(userId: string, pageId: string, id: string): string {
   return `video-staging/${userId}/${pageId}/${id}`;
 }
 
-async function cleanupStaging(userId: string, pageId: string, id: string) {
+function routePartKeyFor(userId: string, pageId: string, id: string, part: number): string {
+  return `video-staging/${userId}/${pageId}/${id}__part_${part}`;
+}
+
+async function cleanupStaging(userId: string, pageId: string, id: string, fileSize?: number) {
+  const storage = getMediaStorage();
+  const keys = [stagingKeyFor(userId, pageId, id)];
+  if (fileSize && fileSize > 0) {
+    const parts = Math.ceil(fileSize / STAGE_ROUTE_PART);
+    for (let i = 1; i <= parts; i++) {
+      keys.push(routePartKeyFor(userId, pageId, id, i));
+    }
+  }
   try {
-    await getStorage().delete(stagingKeyFor(userId, pageId, id));
+    await storage.delete(keys);
   } catch {
-    /* Temporary video staging object may already be removed. */
+    /* Temporary video staging objects may already be removed. */
   }
 }
 
@@ -48,11 +59,11 @@ async function attachStaging(
   projection: Row
 ) {
   if (projection.state !== 'uploading') return projection;
-  const storage = getStorage();
+  const storage = getMediaStorage();
   const key = stagingKeyFor(userId, pageId, projection.id);
 
   if (storage.supportsDirectUpload) {
-    if (row.fileSize <= STAGE_S3_PART) {
+    if (row.fileSize <= STAGE_DIRECT_PART) {
       const token = signStagingClaim([
         'video-stage',
         userId,
@@ -71,41 +82,33 @@ async function attachStaging(
         },
       };
     }
-    const session = await storage.createMultipartUpload(key, {
-      httpMetadata: { contentType: row.payload.type },
-      customMetadata: { videoId: projection.id },
-    });
     const token = signStagingClaim([
       'video-stage',
       userId,
       pageId,
       projection.id,
       key,
-      session.uploadId,
+      'resumable',
       String(row.fileSize),
     ]);
     return {
       ...projection,
       staging: {
-        mode: 'presigned-multipart',
-        partSize: STAGE_S3_PART,
-        uploadId: session.uploadId,
+        mode: 'resumable-put',
+        partSize: STAGE_DIRECT_PART,
         token,
       },
     };
   }
 
   if (row.endOffset - row.startOffset > DIRECT_CHUNK_SAFE) {
-    const session = await storage.createMultipartUpload(key, {
-      httpMetadata: { contentType: row.payload.type },
-    });
     const token = signStagingClaim([
       'video-stage',
       userId,
       pageId,
       projection.id,
       key,
-      session.uploadId,
+      'route-parts',
       String(row.fileSize),
     ]);
     return {
@@ -113,7 +116,7 @@ async function attachStaging(
       staging: {
         mode: 'route-multipart',
         partSize: STAGE_ROUTE_PART,
-        uploadId: session.uploadId,
+        uploadId: 'route-parts',
         token,
       },
     };
@@ -127,7 +130,7 @@ export async function getVideoUploads(r: Request) {
   const params = new URL(r.url).searchParams;
   const id = params.get('id');
   const context = await authorizedPage(user, params.get('pageId'), 'publish', !!id);
-  const repo = videoRepository(database(), secretKey(), user, context.pageId, auditStatement);
+  const repo = videoRepository(database(), secretKey(), user, context.pageId);
   if (!id) return json({ uploads: (await repo.list()).map(videoProjection) });
   const row = await repo.get(uploadId(id));
   if (!row) {
@@ -159,10 +162,11 @@ export async function postVideoUploads(r: Request) {
   if (!isTrustedOrigin(r)) throw new HubError('Yêu cầu không hợp lệ.', 403);
   const userId = String(user.id);
   const params = new URL(r.url).searchParams;
+  const reqOrigin = r.headers.get('origin') || new URL(r.url).origin;
 
   if (r.headers.get('content-type')?.startsWith('application/octet-stream')) {
     const context = await authorizedPage(user, params.get('pageId'), 'publish');
-    const repo = videoRepository(database(), secretKey(), user, context.pageId, auditStatement);
+    const repo = videoRepository(database(), secretKey(), user, context.pageId);
     const row = await repo.get(uploadId(params.get('id')));
     if (!row) {
       throw new HubError(
@@ -174,13 +178,11 @@ export async function postVideoUploads(r: Request) {
     const stagePart = params.get('stagePart');
     if (stagePart !== null) {
       const partNumber = Number(stagePart);
-      const stageUploadId = r.headers.get('x-stage-upload-id') || '';
       const token = r.headers.get('x-stage-token') || '';
       const key = stagingKeyFor(userId, context.pageId, row.id);
       if (
-        !stageUploadId ||
         !verifyStagingClaim(
-          ['video-stage', userId, context.pageId, row.id, key, stageUploadId, String(row.fileSize)],
+          ['video-stage', userId, context.pageId, row.id, key, 'route-parts', String(row.fileSize)],
           token
         )
       ) {
@@ -193,14 +195,23 @@ export async function postVideoUploads(r: Request) {
         STAGE_ROUTE_PART,
         row.fileSize - (partNumber - 1) * STAGE_ROUTE_PART
       );
-      if (!Number.isInteger(partNumber) || partNumber < 1 || expected <= 0 || expected > STAGE_ROUTE_PART) {
+      if (
+        !Number.isInteger(partNumber) ||
+        partNumber < 1 ||
+        expected <= 0 ||
+        expected > STAGE_ROUTE_PART
+      ) {
         throw new HubError('Phần video tạm chưa hợp lệ.', 409, 'upload_failed');
       }
       const bytes = await limitedBody(r, expected);
       if (bytes.byteLength !== expected) {
         throw new HubError('Phần video tạm chưa tải đủ.', 409, 'upload_failed');
       }
-      await getStorage().resumeMultipartUpload(key, stageUploadId).uploadPart(partNumber, bytes);
+      await getMediaStorage().put(
+        routePartKeyFor(userId, context.pageId, row.id, partNumber),
+        bytes,
+        { contentType: 'application/octet-stream' }
+      );
       return json({ ok: true, partNumber, size: bytes.byteLength });
     }
 
@@ -233,7 +244,7 @@ export async function postVideoUploads(r: Request) {
     ![
       'start',
       'presign-put',
-      'presign-part',
+      'presign-resumable',
       'complete-staging',
       'transfer-staged',
       'finish',
@@ -243,7 +254,7 @@ export async function postVideoUploads(r: Request) {
   }
 
   const context = await authorizedPage(user, input.pageId, 'publish');
-  const repo = videoRepository(database(), secretKey(), user, context.pageId, auditStatement);
+  const repo = videoRepository(database(), secretKey(), user, context.pageId);
 
   if (input.action === 'start') {
     const projection = await startVideo(context, input, repo);
@@ -259,7 +270,7 @@ export async function postVideoUploads(r: Request) {
     );
   }
 
-  const storage = getStorage();
+  const storage = getMediaStorage();
   const key = stagingKeyFor(userId, context.pageId, row.id);
 
   if (input.action === 'presign-put') {
@@ -283,74 +294,64 @@ export async function postVideoUploads(r: Request) {
     return json({ url, contentType: row.payload.type });
   }
 
-  if (input.action === 'presign-part') {
+  if (input.action === 'presign-resumable') {
     if (row.state !== 'uploading') {
       throw new HubError('Lượt tải video không ở trạng thái nhận tệp.', 409, 'upload_failed');
     }
-    const stageUploadId = String(input.uploadId || '');
     if (
-      !stageUploadId ||
       !verifyStagingClaim(
-        ['video-stage', userId, context.pageId, row.id, key, stageUploadId, String(row.fileSize)],
+        ['video-stage', userId, context.pageId, row.id, key, 'resumable', String(row.fileSize)],
         input.token
       )
     ) {
-      throw new HubError('Xác thực phần video chưa hợp lệ.', 403);
+      throw new HubError('Xác thực phiên tải video chưa hợp lệ.', 403);
     }
-    const partNumber = Number(input.part);
-    const expected = Math.min(
-      STAGE_S3_PART,
-      row.fileSize - (partNumber - 1) * STAGE_S3_PART
-    );
-    if (!Number.isInteger(partNumber) || partNumber < 1 || expected <= 0) {
-      throw new HubError('Số thứ tự phần video chưa hợp lệ.', 409);
-    }
-    const url = await storage.presignUploadPart(key, stageUploadId, partNumber, {
-      contentLength: expected,
-      expiresInSeconds: 600,
+    const url = await storage.createResumableUpload(key, {
+      contentType: row.payload.type,
+      origin: reqOrigin,
+      metadata: { videoId: row.id },
     });
-    if (!url) throw new HubError('Kho lưu trữ không hỗ trợ tải trực tiếp.', 409);
-    return json({ url, partNumber, expected });
+    if (!url) throw new HubError('Kho lưu trữ không hỗ trợ tải tiếp nối trực tiếp.', 409);
+    return json({ url, contentType: row.payload.type });
   }
 
   if (input.action === 'complete-staging') {
     if (row.state !== 'uploading') {
       throw new HubError('Lượt tải video không ở trạng thái nhận tệp.', 409, 'upload_failed');
     }
-    if (input.uploadId) {
-      const stageUploadId = String(input.uploadId);
+    if (input.mode === 'route-multipart') {
       if (
         !verifyStagingClaim(
-          ['video-stage', userId, context.pageId, row.id, key, stageUploadId, String(row.fileSize)],
+          ['video-stage', userId, context.pageId, row.id, key, 'route-parts', String(row.fileSize)],
           input.token
         )
       ) {
         throw new HubError('Xác thực phiên tải video chưa hợp lệ.', 403);
       }
-      const partSize = storage.supportsDirectUpload ? STAGE_S3_PART : STAGE_ROUTE_PART;
-      const expectedParts = Math.ceil(row.fileSize / partSize);
-      const parts = await storage.listParts(key, stageUploadId);
-      if (parts.length !== expectedParts) {
-        throw new HubError('Video tạm chưa tải đủ các phần.', 409, 'upload_failed');
-      }
+      const totalParts = Math.ceil(row.fileSize / STAGE_ROUTE_PART);
+      const partKeys: string[] = [];
       let total = 0;
-      for (let i = 0; i < expectedParts; i++) {
-        const partNumber = i + 1;
-        const expected = Math.min(partSize, row.fileSize - i * partSize);
-        if (parts[i].partNumber !== partNumber || parts[i].size !== expected) {
-          throw new HubError('Dung lượng phần video tạm không khớp.', 409, 'upload_failed');
+      for (let i = 1; i <= totalParts; i++) {
+        const partKey = routePartKeyFor(userId, context.pageId, row.id, i);
+        const expected = Math.min(STAGE_ROUTE_PART, row.fileSize - (i - 1) * STAGE_ROUTE_PART);
+        const partHead = await storage.head(partKey);
+        if (!partHead || partHead.size !== expected) {
+          throw new HubError('Video tạm chưa tải đủ các phần.', 409, 'upload_failed');
         }
-        total += parts[i].size;
+        partKeys.push(partKey);
+        total += partHead.size;
       }
       if (total !== row.fileSize) {
         throw new HubError('Tổng dung lượng video tạm không khớp.', 409, 'upload_failed');
       }
-      await storage
-        .resumeMultipartUpload(key, stageUploadId)
-        .complete(parts.map((p) => ({ partNumber: p.partNumber, etag: p.etag })));
+      await storage.combineParts(partKeys, key, row.payload.type);
     } else if (
       !verifyStagingClaim(
         ['video-stage', userId, context.pageId, row.id, key, 'put', String(row.fileSize)],
+        input.token
+      ) &&
+      !verifyStagingClaim(
+        ['video-stage', userId, context.pageId, row.id, key, 'resumable', String(row.fileSize)],
         input.token
       )
     ) {
@@ -373,7 +374,7 @@ export async function postVideoUploads(r: Request) {
         throw new HubError('Video không khớp tệp đã xác nhận. Chọn lại video gốc.', 400);
       }
     } catch (error) {
-      await cleanupStaging(userId, context.pageId, row.id);
+      await cleanupStaging(userId, context.pageId, row.id, row.fileSize);
       throw error;
     }
 
@@ -408,7 +409,11 @@ export async function postVideoUploads(r: Request) {
       range: { offset: row.startOffset, length: expected },
     });
     if (!obj) {
-      throw new HubError('Video tạm không còn khả dụng. Tạo lượt tải mới.', 409, 'upload_failed');
+      throw new HubError(
+        'Video tạm không còn khả dụng. Tạo lượt tải mới.',
+        409,
+        'upload_failed'
+      );
     }
     const bytes = new Uint8Array(await obj.arrayBuffer());
     if (bytes.byteLength !== expected) {
@@ -417,11 +422,11 @@ export async function postVideoUploads(r: Request) {
     try {
       const projection = await transferVideo(context, row, row.startOffset, bytes, repo);
       if (projection.state !== 'uploading') {
-        await cleanupStaging(userId, context.pageId, row.id);
+        await cleanupStaging(userId, context.pageId, row.id, row.fileSize);
       }
       return json(projection);
     } catch (error) {
-      await cleanupStaging(userId, context.pageId, row.id);
+      await cleanupStaging(userId, context.pageId, row.id, row.fileSize);
       throw error;
     }
   }
@@ -429,7 +434,7 @@ export async function postVideoUploads(r: Request) {
   try {
     return json(await finishVideo(context, row, repo));
   } finally {
-    await cleanupStaging(userId, context.pageId, row.id);
+    await cleanupStaging(userId, context.pageId, row.id, row.fileSize);
   }
 }
 

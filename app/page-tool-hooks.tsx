@@ -83,12 +83,47 @@ export async function putPresignedBlob(
   } catch (e) {
     if (e instanceof Error && e.name === 'AbortError') throw e;
     throw new ToolError(
-      'Chưa tải được tệp lên kho lưu trữ trực tiếp. Kiểm tra kết nối và cấu hình CORS của R2/S3.'
+      'Chưa tải được tệp lên kho lưu trữ trực tiếp. Kiểm tra kết nối và cấu hình CORS của Cloud Storage for Firebase.'
     );
   }
   if (!response.ok) {
     throw new ToolError(
-      `Kho lưu trữ từ chối tệp (HTTP ${response.status}). Kiểm tra cấu hình R2/S3.`
+      `Kho lưu trữ từ chối tệp (HTTP ${response.status}). Kiểm tra cấu hình Cloud Storage for Firebase.`
+    );
+  }
+}
+
+export async function putResumableChunk(
+  url: string,
+  chunk: Blob,
+  options: {
+    start: number;
+    end: number;
+    total: number;
+    contentType?: string;
+    signal?: AbortSignal;
+  }
+) {
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'PUT',
+      body: chunk,
+      headers: {
+        ...(options.contentType ? { 'content-type': options.contentType } : {}),
+        'content-range': `bytes ${options.start}-${options.end - 1}/${options.total}`,
+      },
+      signal: options.signal,
+    });
+  } catch (e) {
+    if (e instanceof Error && e.name === 'AbortError') throw e;
+    throw new ToolError(
+      'Chưa tải được phần video lên Cloud Storage for Firebase. Kiểm tra kết nối và cấu hình CORS.'
+    );
+  }
+  if (response.status !== 308 && !response.ok) {
+    throw new ToolError(
+      `Cloud Storage từ chối phần video (HTTP ${response.status}). Kiểm tra cấu hình CORS và quyền tải lên.`
     );
   }
 }
@@ -196,7 +231,10 @@ export function useToolList<T extends Item>(
     [query, collection, enabled, onAccessChange]
   );
   useEffect(() => {
-    void load();
+    let mounted = true;
+    queueMicrotask(() => {
+      if (mounted) void load();
+    });
     const refresh = () => {
       if (document.visibilityState === 'visible' && !paused.current) {
         void load('', true, true);
@@ -213,6 +251,7 @@ export function useToolList<T extends Item>(
       document.addEventListener('visibilitychange', refresh);
     }
     return () => {
+      mounted = false;
       active.current?.abort();
       active.current = null;
       if (interval) clearInterval(interval);

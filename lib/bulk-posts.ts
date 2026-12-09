@@ -1,4 +1,5 @@
-import { getStorage } from './platform/storage';
+import { getMediaStorage } from './firebase/storage';
+import { COLLECTIONS } from './firebase/collections.mjs';
 import { database, isTrustedOrigin, secretKey, signedIn } from './core';
 import { authorizedPage, limitedBody, pageToolsError } from './page-tools';
 import { digest } from './security.mjs';
@@ -16,7 +17,6 @@ import { pageActionRepository } from './page-actions.mjs';
 import { videoRepository } from './video-repository.mjs';
 import { uploadId, videoSignature } from './video-policy.mjs';
 import { validatePhotos, blobHash } from './social-media.mjs';
-import { auditStatement } from './accounts';
 
 type Row = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -29,8 +29,12 @@ const json = (data: unknown) =>
     },
   });
 
-const bucket = () => getStorage();
+const bucket = () => getMediaStorage();
 const repository = (user: Row) => bulkRepository(database(), secretKey(), user.id);
+
+function bulkPartKey(baseKey: string, part: number): string {
+  return `${baseKey}__part_${part}`;
+}
 
 async function owned(repo: Row, id: unknown) {
   const batch = await repo.get(uploadId(id));
@@ -40,14 +44,12 @@ async function owned(repo: Row, id: unknown) {
 
 async function allowedPages(user: Row) {
   if (user.owner) return null;
-  return new Set(
-    (
-      await database()
-        .prepare('SELECT page_id FROM page_access WHERE user_id=? AND can_publish=1')
-        .bind(user.id)
-        .all<{ page_id: string }>()
-    ).results.map((p) => p.page_id)
-  );
+  const snap = await database()
+    .collection(COLLECTIONS.pageAccess)
+    .where('user_id', '==', user.id)
+    .where('can_publish', '==', 1)
+    .get();
+  return new Set(snap.docs.map((d) => String(d.data().page_id)));
 }
 
 async function detail(user: Row, batch: Row, repo: Row) {
@@ -70,6 +72,11 @@ async function detail(user: Row, batch: Row, repo: Row) {
         }
   );
   const f = batch.media[0];
+  const receivedVideo =
+    typeof f?.receivedBytes === 'number'
+      ? f.receivedBytes
+      : (f?.parts || []).reduce((n: number, p: Row) => n + p.size, 0);
+
   return {
     id: batch.id,
     payload: batch.payload,
@@ -82,7 +89,7 @@ async function detail(user: Row, batch: Row, repo: Row) {
       directUpload: bucket().supportsDirectUpload,
       received:
         batch.payload.kind === 'video'
-          ? (f?.parts || []).reduce((n: number, p: Row) => n + p.size, 0)
+          ? receivedVideo
           : batch.status === 'uploading'
             ? 0
             : batch.media.reduce((n: number, m: Row) => n + m.size, 0),
@@ -100,29 +107,37 @@ async function assertMediaAccess(user: Row, batch: Row, repo: Row) {
 }
 
 async function removeMedia(media: Row[]) {
+  const keys: string[] = [];
   for (const m of media) {
-    try {
-      await bucket().delete(m.key);
-      if (m.uploadId) await bucket().resumeMultipartUpload(m.key, m.uploadId).abort();
-    } catch {
-      /* Cleanup can be repeated without affecting Facebook posts. */
+    if (m.key) keys.push(m.key);
+    if (Array.isArray(m.parts)) {
+      for (const p of m.parts) {
+        if (m.key && p.partNumber) keys.push(bulkPartKey(m.key, Number(p.partNumber)));
+      }
     }
+  }
+  if (!keys.length) return;
+  try {
+    await bucket().delete(keys);
+  } catch {
+    /* Cleanup can be repeated without affecting Facebook posts. */
   }
 }
 
 async function cleanupExpired(user: Row) {
-  const rows = await database()
-    .prepare(
-      "SELECT id,media FROM bulk_posts WHERE user_id=? AND expires<? AND status<>'expired' LIMIT 20"
-    )
-    .bind(user.id, Date.now())
-    .all<Row>();
-  for (const row of rows.results) {
-    await removeMedia(JSON.parse(row.media));
-    await database()
-      .prepare("UPDATE bulk_posts SET status='expired' WHERE id=? AND user_id=?")
-      .bind(row.id, user.id)
-      .run();
+  const db = database();
+  const snap = await db
+    .collection(COLLECTIONS.bulkPosts)
+    .where('user_id', '==', user.id)
+    .where('expires', '<', Date.now())
+    .limit(20)
+    .get();
+  for (const doc of snap.docs) {
+    const row = doc.data() as Row;
+    if (row.status === 'expired') continue;
+    const media = Array.isArray(row.media) ? row.media : JSON.parse(row.media || '[]');
+    await removeMedia(media);
+    await doc.ref.update({ status: 'expired' });
   }
 }
 
@@ -155,7 +170,7 @@ async function uploadPhotos(r: Request, user: Row, batch: Row, repo: Row) {
     }
     for (let i = 0; i < photos.length; i++) {
       await bucket().put(batch.media[i].key, await photos[i].arrayBuffer(), {
-        httpMetadata: { contentType: photos[i].type },
+        contentType: photos[i].type,
       });
     }
     await repo.saveMedia(batch.id, batch.media, 'ready', lease);
@@ -258,16 +273,11 @@ async function uploadVideoPart(r: Request, user: Row, batch: Row, repo: Row) {
         throw new HubError('Video không khớp tệp đã xác nhận. Chọn lại video gốc.');
       }
     }
-    if (!m.uploadId) {
-      const session = await bucket().createMultipartUpload(m.key, {
-        httpMetadata: { contentType: m.type },
-        customMetadata: { batch: batch.id },
-      });
-      m.uploadId = session.uploadId;
-      await repo.saveMedia(batch.id, batch.media, 'uploading', lease, true);
-    }
-    const saved = await bucket().resumeMultipartUpload(m.key, m.uploadId).uploadPart(part, bytes);
-    m.parts.push({ partNumber: part, etag: saved.etag, size: bytes.byteLength, hash });
+    await bucket().put(bulkPartKey(m.key, part), bytes, {
+      contentType: 'application/octet-stream',
+    });
+    m.parts.push({ partNumber: part, size: bytes.byteLength, hash });
+    m.receivedBytes = m.parts.reduce((n: number, p: Row) => n + p.size, 0);
     await repo.saveMedia(batch.id, batch.media, 'uploading', lease);
     return json(await detail(user, await repo.get(batch.id), repo));
   } finally {
@@ -275,17 +285,19 @@ async function uploadVideoPart(r: Request, user: Row, batch: Row, repo: Row) {
   }
 }
 
-async function presignVideoPart(user: Row, batch: Row, repo: Row, partInput: unknown) {
+async function presignVideoResumable(
+  reqOrigin: string,
+  user: Row,
+  batch: Row,
+  repo: Row
+) {
   await assertMediaAccess(user, batch, repo);
   if (batch.payload.kind !== 'video') throw new HubError('Đợt này không nhận video.');
   if (batch.status === 'ready') {
     return json({ directUpload: true, alreadyReady: true, batch: await detail(user, batch, repo) });
   }
   if (!bucket().supportsDirectUpload) return json({ directUpload: false });
-  const part = Number(partInput);
-  if (!Number.isInteger(part) || part < 1 || part > 64) {
-    throw new HubError('Phần video chưa hợp lệ.');
-  }
+
   const lease = await repo.lockMedia(batch.id);
   if (!lease) {
     throw new HubError(
@@ -296,43 +308,44 @@ async function presignVideoPart(user: Row, batch: Row, repo: Row, partInput: unk
   try {
     batch = await repo.get(batch.id);
     const m = batch.media[0];
-    m.parts ||= [];
-    const expected = Math.min(BULK_VIDEO_PART, m.size - (part - 1) * BULK_VIDEO_PART);
-    if (expected <= 0 || part > m.parts.length + 1) {
-      throw new HubError('Phần video không đúng thứ tự.', 409);
-    }
-    if (!m.uploadId) {
-      const session = await bucket().createMultipartUpload(m.key, {
-        httpMetadata: { contentType: m.type },
-        customMetadata: { batch: batch.id },
-      });
-      m.uploadId = session.uploadId;
-      await repo.saveMedia(batch.id, batch.media, 'uploading', lease, true);
-    }
-    const url = await bucket().presignUploadPart(m.key, m.uploadId, part, {
-      contentLength: expected,
-      expiresInSeconds: 600,
-    });
+    const url =
+      typeof m.resumableUrl === 'string' && m.resumableUrl
+        ? m.resumableUrl
+        : await bucket().createResumableUpload(m.key, {
+            contentType: m.type,
+            origin: reqOrigin,
+            metadata: { batch: batch.id },
+          });
     if (!url) return json({ directUpload: false });
-    return json({ directUpload: true, part, expected, url });
+    if (!m.resumableUrl) {
+      m.resumableUrl = url;
+      m.receivedBytes ||= 0;
+      await repo.saveMedia(batch.id, batch.media, 'uploading', lease);
+    }
+    return json({
+      directUpload: true,
+      uploadUrl: url,
+      partSize: BULK_VIDEO_PART,
+      receivedBytes: Number(m.receivedBytes || 0),
+    });
   } finally {
     await repo.releaseMedia(batch.id, lease);
   }
 }
 
-async function recordVideoPart(
+async function recordVideoProgress(
   user: Row,
   batch: Row,
   repo: Row,
-  partInput: unknown,
-  hashInput: unknown
+  receivedInput: unknown
 ) {
   await assertMediaAccess(user, batch, repo);
   if (batch.payload.kind !== 'video') throw new HubError('Đợt này không nhận video.');
   if (batch.status === 'ready') return json(await detail(user, batch, repo));
-  const part = Number(partInput);
-  if (!Number.isInteger(part) || part < 1 || part > 64) {
-    throw new HubError('Phần video chưa hợp lệ.');
+  const received = Number(receivedInput);
+  const m0 = batch.media[0];
+  if (!Number.isSafeInteger(received) || received < 0 || received > m0.size) {
+    throw new HubError('Tiến độ tải video chưa hợp lệ.');
   }
   const lease = await repo.lockMedia(batch.id);
   if (!lease) {
@@ -344,27 +357,10 @@ async function recordVideoPart(
   try {
     batch = await repo.get(batch.id);
     const m = batch.media[0];
-    m.parts ||= [];
-    const expected = Math.min(BULK_VIDEO_PART, m.size - (part - 1) * BULK_VIDEO_PART);
-    if (expected <= 0 || part > m.parts.length + 1) {
-      throw new HubError('Phần video không đúng thứ tự.', 409);
+    if (received > Number(m.receivedBytes || 0)) {
+      m.receivedBytes = received;
+      await repo.saveMedia(batch.id, batch.media, 'uploading', lease);
     }
-    if (!m.uploadId) throw new HubError('Chưa khởi tạo phiên tải video.', 409);
-    const remoteParts = await bucket().listParts(m.key, m.uploadId);
-    const remote = remoteParts.find((p) => p.partNumber === part);
-    if (!remote || remote.size !== expected) {
-      throw new HubError('Phần video chưa tải đủ lên kho lưu trữ.', 409);
-    }
-    if (part <= m.parts.length) {
-      return json(await detail(user, batch, repo));
-    }
-    m.parts.push({
-      partNumber: part,
-      etag: remote.etag,
-      size: remote.size,
-      hash: typeof hashInput === 'string' ? hashInput.slice(0, 64) : '',
-    });
-    await repo.saveMedia(batch.id, batch.media, 'uploading', lease);
     return json(await detail(user, await repo.get(batch.id), repo));
   } finally {
     await repo.releaseMedia(batch.id, lease);
@@ -380,21 +376,23 @@ async function completeVideo(user: Row, batch: Row, repo: Row) {
     throw new HubError('Đợt đăng không sẵn sàng hoàn tất video.', 409);
   }
   try {
+    batch = await repo.get(batch.id);
     const m = batch.media[0];
-    if (
-      !m.uploadId ||
-      (m.parts || []).reduce((n: number, p: Row) => n + p.size, 0) !== m.size
-    ) {
-      throw new HubError('Video chưa tải đủ.');
-    }
     const existing = await bucket().head(m.key);
     if (!existing) {
-      await bucket()
-        .resumeMultipartUpload(m.key, m.uploadId)
-        .complete(
-          m.parts.map((p: Row) => ({ partNumber: p.partNumber, etag: p.etag }))
-        );
+      if (!Array.isArray(m.parts) || !m.parts.length) {
+        throw new HubError('Video chưa tải đủ.');
+      }
+      const total = m.parts.reduce((n: number, p: Row) => n + p.size, 0);
+      if (total !== m.size) {
+        throw new HubError('Video chưa tải đủ.');
+      }
+      const partKeys = [...m.parts]
+        .sort((a: Row, b: Row) => a.partNumber - b.partNumber)
+        .map((p: Row) => bulkPartKey(m.key, Number(p.partNumber)));
+      await bucket().combineParts(partKeys, m.key, m.type);
     }
+
     const result = await bucket().head(m.key);
     if (result?.size !== m.size) {
       throw new HubError('Chưa xác nhận video đã tải đủ.', 502);
@@ -415,7 +413,9 @@ async function completeVideo(user: Row, batch: Row, repo: Row) {
       throw error;
     }
 
-    delete m.uploadId;
+    delete m.resumableUrl;
+    delete m.parts;
+    m.receivedBytes = m.size;
     await repo.saveMedia(batch.id, batch.media, 'ready', lease);
     return detail(user, await repo.get(batch.id), repo);
   } finally {
@@ -454,6 +454,8 @@ export async function postBulkPosts(r: Request) {
   const repo = repository(user);
   const type = r.headers.get('content-type') || '';
   const params = new URL(r.url).searchParams;
+  const reqOrigin = r.headers.get('origin') || new URL(r.url).origin;
+
   if (type.startsWith('multipart/form-data')) {
     return uploadPhotos(r, user, await owned(repo, params.get('id')), repo);
   }
@@ -477,8 +479,8 @@ export async function postBulkPosts(r: Request) {
       'complete-video',
       'presign-photos',
       'commit-photos',
-      'presign-video-part',
-      'record-video-part',
+      'presign-video-resumable',
+      'record-video-progress',
     ].includes(input.action)
   ) {
     throw new HubError('Tác vụ đăng nhiều Page chưa hợp lệ.');
@@ -495,23 +497,26 @@ export async function postBulkPosts(r: Request) {
       }
       return json(await detail(user, existing, repo));
     }
+    const db = database();
     const targets = [];
     for (const pageId of pageIds) {
       await authorizedPage(user, pageId, 'publish', false);
-      const p = await database()
-        .prepare('SELECT id,name FROM pages WHERE id=?')
-        .bind(pageId)
-        .first();
-      targets.push(p);
+      const pSnap = await db.collection(COLLECTIONS.pages).doc(pageId).get();
+      if (!pSnap.exists) {
+        throw new HubError('Page không thuộc hệ thống.', 404);
+      }
+      const p = pSnap.data() as Row;
+      targets.push({ id: pSnap.id, name: p.name });
     }
     await cleanupExpired(user);
-    const count = await database()
-      .prepare(
-        "SELECT count(*) AS n FROM bulk_posts WHERE user_id=? AND status NOT IN ('completed','expired')"
-      )
-      .bind(user.id)
-      .first<{ n: number }>();
-    if ((count?.n || 0) >= 20) {
+    const activeSnap = await db
+      .collection(COLLECTIONS.bulkPosts)
+      .where('user_id', '==', user.id)
+      .get();
+    const activeCount = activeSnap.docs.filter(
+      (d) => !['completed', 'expired'].includes(String(d.data().status || ''))
+    ).length;
+    if (activeCount >= 20) {
       throw new HubError(
         'Đang có 20 đợt chưa hoàn tất. Tiếp tục đợt hiện có trước khi tạo thêm.',
         409
@@ -534,11 +539,11 @@ export async function postBulkPosts(r: Request) {
   await detail(user, batch, repo);
   if (input.action === 'presign-photos') return presignPhotos(user, batch, repo);
   if (input.action === 'commit-photos') return commitPhotos(user, batch, repo);
-  if (input.action === 'presign-video-part') {
-    return presignVideoPart(user, batch, repo, input.part);
+  if (input.action === 'presign-video-resumable') {
+    return presignVideoResumable(reqOrigin, user, batch, repo);
   }
-  if (input.action === 'record-video-part') {
-    return recordVideoPart(user, batch, repo, input.part, input.hash);
+  if (input.action === 'record-video-progress') {
+    return recordVideoProgress(user, batch, repo, input.receivedBytes);
   }
   if (input.action === 'complete-video') {
     return json(await completeVideo(user, batch, repo));
@@ -568,14 +573,8 @@ export async function postBulkPosts(r: Request) {
     throw error;
   }
 
-  const actions = pageActionRepository(database(), user, target.page_id, auditStatement);
-  const videos = videoRepository(
-    database(),
-    secretKey(),
-    user,
-    target.page_id,
-    auditStatement
-  );
+  const actions = pageActionRepository(database(), user, target.page_id);
+  const videos = videoRepository(database(), secretKey(), user, target.page_id);
   const result = await runBulkTarget(batch, target, context, repo, {
     actions,
     videos,

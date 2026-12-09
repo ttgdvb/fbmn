@@ -1,0 +1,80 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "post_drafts",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "page_id", "order": "ASCENDING" },
+        { "fieldPath": "updated", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "post_drafts",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "page_id", "order": "ASCENDING" },
+        { "fieldPath": "status", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "post_drafts",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "page_id", "order": "ASCENDING" },
+        { "fieldPath": "post_id", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "page_access",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_id", "order": "ASCENDING" },
+        { "fieldPath": "can_publish", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "page_access",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_id", "order": "ASCENDING" },
+        { "fieldPath": "can_message", "order": "ASCENDING" },
+        { "fieldPath": "page_id", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "video_uploads",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_id", "order": "ASCENDING" },
+        { "fieldPath": "page_id", "order": "ASCENDING" },
+        { "fieldPath": "updated", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "bulk_posts",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_id", "order": "ASCENDING" },
+        { "fieldPath": "created", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "bulk_posts",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_id", "order": "ASCENDING" },
+        { "fieldPath": "expires", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "bulk_targets",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "batch_id", "order": "ASCENDING" },
+        { "fieldPath": "user_id", "order": "ASCENDING" },
+        { "fieldPath": "page_name", "order": "ASCENDING" }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}

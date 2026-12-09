@@ -1,6 +1,7 @@
 import { database, isTrustedOrigin, signedIn, config, secretKey } from './core';
-import { getStorage } from './platform/storage';
-import { signStagingClaim, verifyStagingClaim } from './platform/bootstrap';
+import { COLLECTIONS, pageAccessDocId } from './firebase/collections.mjs';
+import { getMediaStorage } from './firebase/storage';
+import { signStagingClaim, verifyStagingClaim } from './firebase/bootstrap';
 import { decrypt } from './security.mjs';
 import { HubError } from './meta.mjs';
 import { socialCapabilities, assertPagePermission } from './social-policy.mjs';
@@ -9,7 +10,6 @@ import { MAX_PHOTOS, MAX_PHOTO_TOTAL } from './social-media.mjs';
 import { runOutbound } from './outbound-service.mjs';
 import { runPostMutation } from './post-mutations.mjs';
 import { pageActionRepository } from './page-actions.mjs';
-import { auditStatement } from './accounts';
 import {
   draftMedia,
   listDrafts,
@@ -17,6 +17,7 @@ import {
   finishDraft,
   claimDraft,
   releaseDraft,
+  markDraftDeleted,
 } from './post-drafts';
 import { webhookStatus, activateWebhook } from './messenger-webhook';
 
@@ -62,12 +63,37 @@ export async function authorizedPage(
   requireReady = true
 ) {
   if (typeof id !== 'string' || !/^\d+$/.test(id)) throw new HubError('Chọn Page hợp lệ.');
-  const page = await database()
-    .prepare(
-      'SELECT p.id,p.name,p.status,p.tasks,p.token,c.scopes,c.status AS connection_status,a.user_id AS access_user_id,a.role,a.can_publish,a.can_message FROM pages p JOIN connections c ON c.id=p.connection_id LEFT JOIN page_access a ON a.page_id=p.id AND a.user_id=? WHERE p.id=?'
-    )
-    .bind(user.id, id)
-    .first<Row>();
+  const db = database();
+  const [pageSnap, accessSnap] = await Promise.all([
+    db.collection(COLLECTIONS.pages).doc(id).get(),
+    user.owner
+      ? Promise.resolve(null)
+      : db.collection(COLLECTIONS.pageAccess).doc(pageAccessDocId(user.id, id)).get(),
+  ]);
+
+  let page: Row | null = null;
+  if (pageSnap.exists) {
+    const p = pageSnap.data() as Row;
+    const connSnap = p.connection_id
+      ? await db.collection(COLLECTIONS.connections).doc(String(p.connection_id)).get()
+      : null;
+    const conn = connSnap?.exists ? (connSnap.data() as Row) : null;
+    const grant = accessSnap?.exists ? (accessSnap.data() as Row) : null;
+    page = {
+      id: pageSnap.id,
+      name: p.name,
+      status: p.status,
+      tasks: p.tasks,
+      token: p.token,
+      scopes: conn?.scopes ?? '[]',
+      connection_status: conn?.status ?? 'disconnected',
+      access_user_id: grant?.user_id ?? null,
+      role: grant?.role ?? null,
+      can_publish: grant?.can_publish ?? 0,
+      can_message: grant?.can_message ?? 0,
+    };
+  }
+
   assertPagePermission(user, page, permission);
   if (!requireReady) return { pageId: id, userId: user.id, version: '', token: '' };
   const availability =
@@ -86,7 +112,16 @@ export async function getPageTools(r: Request) {
   const user = await signedIn(r);
   const params = new URL(r.url).searchParams;
   const view = params.get('view');
-  if (!['posts', 'conversations', 'messages', 'drafts', 'draft-media', 'signals'].includes(view || '')) {
+  if (
+    ![
+      'posts',
+      'conversations',
+      'messages',
+      'drafts',
+      'draft-media',
+      'signals',
+    ].includes(view || '')
+  ) {
     throw new HubError('Màn hình chưa hợp lệ.');
   }
   const local = ['drafts', 'draft-media', 'signals'].includes(view!);
@@ -148,7 +183,7 @@ async function presignPageMedia(user: Row, input: Row) {
     scope === 'message' ? 'message' : 'publish',
     scope !== 'draft'
   );
-  const storage = getStorage();
+  const storage = getMediaStorage();
   if (!storage.supportsDirectUpload) {
     return { directUpload: false, uploads: [] };
   }
@@ -229,10 +264,13 @@ async function resolveStagedFile(
   ) {
     throw new HubError('Xác thực tệp tạm chưa hợp lệ. Vui lòng chọn lại tệp.', 403);
   }
-  const storage = getStorage();
+  const storage = getMediaStorage();
   const object = await storage.get(item.key);
   if (!object || object.size !== size) {
-    throw new HubError('Tệp vừa tải chưa sẵn sàng trong kho lưu trữ. Vui lòng thử lại.', 409);
+    throw new HubError(
+      'Tệp vừa tải chưa sẵn sàng trong kho lưu trữ. Vui lòng thử lại.',
+      409
+    );
   }
   stagedKeys.push(item.key);
   return new File([await object.arrayBuffer()], name, { type });
@@ -317,15 +355,12 @@ export async function postPageTools(r: Request) {
       return json(await activateWebhook(context, new URL(r.url).origin));
     }
 
-    const repository = pageActionRepository(database(), user, context.pageId, auditStatement);
+    const repository = pageActionRepository(database(), user, context.pageId);
     if (['edit-post', 'delete-post'].includes(input.action)) {
       const result = await runPostMutation(context, input, repository);
       if (input.action === 'delete-post') {
         try {
-          await database()
-            .prepare("UPDATE post_drafts SET status='deleted',updated=? WHERE page_id=? AND post_id=?")
-            .bind(new Date().toISOString(), context.pageId, result.postId)
-            .run();
+          await markDraftDeleted(context.pageId, result.postId);
         } catch {
           return json({ ...result, draftSync: false });
         }
@@ -364,7 +399,7 @@ export async function postPageTools(r: Request) {
   } finally {
     if (stagedKeys.length) {
       try {
-        await getStorage().delete(stagedKeys);
+        await getMediaStorage().delete(stagedKeys);
       } catch {
         /* Temporary staging objects can be cleaned up asynchronously. */
       }

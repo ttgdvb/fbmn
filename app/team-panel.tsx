@@ -18,7 +18,7 @@ export function TeamPanel({ users, grants, pages, audit, act, busy }: { users: U
   const [createdAccess, setCreatedAccess] = useState<CreatedAccess | null>(null);
   const visibleUsers = users.filter(u => !!u.deleted_at===showDeleted && `${u.name} ${u.username}`.toLocaleLowerCase('vi').includes(search.toLocaleLowerCase('vi')));
   const selected = visibleUsers.find(u => u.id === selectedId)||visibleUsers[0], chosenId=selected?.id;
-  useEffect(() => { setDraft(Object.fromEntries(grants.filter(g => g.user_id === chosenId).map(g => [g.page_id, { role: g.role, canPublish: !!g.can_publish, canMessage: !!g.can_message }]))); }, [grants, chosenId]);
+  useEffect(() => { let active = true; queueMicrotask(() => { if (active) setDraft(Object.fromEntries(grants.filter(g => g.user_id === chosenId).map(g => [g.page_id, { role: g.role, canPublish: !!g.can_publish, canMessage: !!g.can_message }]))); }); return () => { active = false; }; }, [grants, chosenId]);
   const staff = users.filter(u => !u.owner&&!u.deleted_at), active = staff.filter(u => u.active), deleted=users.filter(u=>!u.owner&&u.deleted_at);
   const saved = Object.fromEntries(grants.filter(g => g.user_id === chosenId).map(g => [g.page_id, { role: g.role, canPublish: !!g.can_publish, canMessage: !!g.can_message }]));
   const dirty = pages.some(p => { const a = draft[p.id] || emptyGrant, b = saved[p.id] || emptyGrant; return a.role !== b.role || a.canPublish !== b.canPublish || a.canMessage !== b.canMessage; });
